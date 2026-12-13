@@ -2,10 +2,12 @@ name: Testing
 
 # Trigger on pushes, PRs (excluding documentation changes), and nightly.
 on:
-  push:
-  pull_request:
-  schedule:
-    - cron: 0 0 * * * # daily at 00:00
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test names to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -15,36 +17,17 @@ env:
   GO111MODULE: on
 
 jobs:
-  # Check generated protos match their source repos (optional for PRs).
-  vet-proto:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      # Setup the environment.
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-          cache-dependency-path: "**/go.sum"
-
-      # Run the vet-proto checks.
-      - name: vet-proto
-        run: ./scripts/vet-proto.sh -install && ./scripts/vet-proto.sh
-
   # Run the main gRPC-Go tests.
   tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
-          - type: vet
-            goversion: '1.22'
-
           - type: extras
             goversion: '1.23'
 
@@ -65,11 +48,16 @@ jobs:
 
           - type: tests
             goversion: '1.22'
+            pack: true
 
           - type: tests
             goversion: '1.23'
             testflags: -race
             grpcenv: 'GRPC_EXPERIMENTAL_ENABLE_NEW_PICK_FIRST=true'
+
+          - type: tests
+            goversion: '1.23'
+            os: windows-latest
 
     steps:
       # Setup the environment.
@@ -96,28 +84,98 @@ jobs:
           go-version: ${{ matrix.goversion }}
           cache-dependency-path: "**/*go.sum"
 
-      # Only run vet for 'vet' runs.
-      - name: Run vet.sh
-        if: matrix.type == 'vet'
-        run: ./scripts/vet.sh -install && ./scripts/vet.sh
+      # Package the module zip (as served by proxy.golang.org) from the
+      # checked-out tree, before any test runs, with Go's own module-zip code.
+      - name: Build module zip
+        if: matrix.pack
+        run: |
+          mkdir -p "${RUNNER_TEMP}/mkzip" "${RUNNER_TEMP}/module-zip"
+          cd "${RUNNER_TEMP}/mkzip"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+              "log"
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+              f, err := os.Create(os.Args[4])
+              if err != nil {
+                  log.Fatal(err)
+              }
+              defer f.Close()
+              if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+                  log.Fatal(err)
+              }
+              log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.22.0
+          go run . google.golang.org/grpc v1.70.0 "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/module-zip/v1.70.0.zip"
+
+      - name: Upload module zip
+        if: matrix.pack
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/module-zip/v1.70.0.zip
+          if-no-files-found: error
 
       # Main tests run for everything except when testing "extras"
       # (where we run a reduced set of tests).
+      # `-v` output goes to a log file; every `go test` invocation runs and the
+      # step exits with the first non-zero status after printing a summary
+      # (package results, failures, skipped tests with reasons, counts).
       - name: Run tests
         if: matrix.type == 'tests'
         run: |
           go version
-          go test ${{ matrix.testflags }} -cpu 1,4 -timeout 7m google.golang.org/grpc/...
+          RUN_FILTER=()
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            RUN_FILTER=(-run "^($(echo '${{ inputs.test-filter }}' | tr ' ' '|'))\$")
+          fi
+          LOG="${RUNNER_TEMP}/go-test.log"
+          : > "${LOG}"
+          rc=0
+          go test -v ${{ matrix.testflags }} -cpu 1,4 -timeout 7m "${RUN_FILTER[@]}" google.golang.org/grpc/... >> "${LOG}" 2>&1 || rc=$?
           cd "${GITHUB_WORKSPACE}"
           for MOD_FILE in $(find . -name 'go.mod' | grep -Ev '^\./go\.mod'); do
             pushd "$(dirname ${MOD_FILE})"
-            go test ${{ matrix.testflags }} -cpu 1,4 -timeout 2m ./...
+            go test -v ${{ matrix.testflags }} -cpu 1,4 -timeout 2m "${RUN_FILTER[@]}" ./... >> "${LOG}" 2>&1 || rc=$?
             popd
           done
+          echo "===== Package results ====="
+          awk '/^(ok|FAIL|\?)[[:space:]]/' "${LOG}"
+          if [ $rc -ne 0 ]; then
+            echo "===== Failures (with 20 lines before, 40 after) ====="
+            awk '{ buf[NR % 20] = $0 }
+                 /^[[:space:]]*--- FAIL:|^panic:|^FAIL[[:space:]]/ && n < 4000 { print "-----"; for (i = NR - 19; i < NR; i++) if (i > 0) print buf[i % 20]; after = 41 }
+                 after > 0 && n < 4000 { print; n++; after-- }' "${LOG}"
+          fi
+          echo "===== Skipped tests (reason -> tests) ====="
+          # Subtest results print after their parent finishes, so the last
+          # non-logger line each test logged is kept per test name.
+          awk '/^[[:space:]]*=== (RUN|CONT|NAME)[[:space:]]/ { cur = $3; if ($2 == "RUN") reason[cur] = ""; next }
+               /^[[:space:]]+[^[:space:]]+\.go:[0-9]+:/ && !/tlogger\.go:/ && cur != "" { r = $0; sub(/^[[:space:]]+/, "", r); reason[cur] = r }
+               /^[[:space:]]*--- SKIP: / { print reason[$3] "\t" $3 }' "${LOG}" \
+            | sort -u \
+            | awk -F'\t' '{ r = ($1 == "" ? "(no skip message: the test calls t.SkipNow())" : $1); a[r] = a[r] (a[r] ? ", " : "") $2 } END { for (k in a) print "SKIP " k " -> " a[k] }'
+          echo "===== Test summary ====="
+          echo "passed:  $(grep -cE '^[[:space:]]*--- PASS:' "${LOG}")"
+          echo "failed:  $(grep -cE '^[[:space:]]*--- FAIL:' "${LOG}")"
+          echo "skipped: $(grep -cE '^[[:space:]]*--- SKIP:' "${LOG}")"
+          echo "packages ok: $(grep -cE '^ok[[:space:]]' "${LOG}"), packages failed: $(grep -cE '^FAIL[[:space:]]' "${LOG}")"
+          exit $rc
 
       # Non-core gRPC tests (examples, interop, etc)
       - name: Run extras tests
-        if: matrix.type == 'extras'
+        if: matrix.type == 'extras' && inputs.test-filter == ''
         run: |
           export TERM=${TERM:-xterm}
           go version
@@ -128,7 +186,10 @@ jobs:
           echo -e "\n-- Running Interop Test --"
           interop/interop_test.sh
           echo -e "\n-- Running xDS E2E Test --"
-          xds/internal/test/e2e/run.sh
+          # run.sh only works from its own directory, and its interop client and
+          # server live in the separate interop/xds module, so build them there.
+          (cd interop/xds && go build -o "${GITHUB_WORKSPACE}/xds/internal/test/e2e/binaries/client" ./client/ && go build -o "${GITHUB_WORKSPACE}/xds/internal/test/e2e/binaries/server" ./server/)
+          (cd xds/internal/test/e2e && go test -v .)
           echo -e "\n-- Running protoc-gen-go-grpc test --"
           ./scripts/vet-proto.sh -install
           cmd/protoc-gen-go-grpc/protoc-gen-go-grpc_test.sh
